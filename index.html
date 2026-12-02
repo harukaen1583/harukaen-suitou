@@ -734,6 +734,22 @@ function attachPhoto(file) {
   });
 }
 
+// 登録番号：文字読み取りで「T」が「〒」「丁」などに化けることがあるので、
+// 1) T＋13けた 2)「登録番号」のすぐあとの13けた 3) 似た文字＋13けたで、法人番号の決まり(先頭の確かめ数字)に合うもの
+function corpOk(n) {
+  var s = 0;
+  for (var i = 1; i <= 12; i++) s += Number(n.charAt(13 - i)) * (i % 2 ? 1 : 2);
+  return 9 - (s % 9) === Number(n.charAt(0));
+}
+function findInv(flat) {
+  var c = flat.replace(/[ \t\-‐－ー―]/g, ''), m;
+  if ((m = c.match(/[TＴ](\d{13})(?!\d)/))) return 'T' + m[1];
+  if ((m = c.match(/登録番号[:：]?\n?[^\d\n]{0,2}(\d{13})(?!\d)/))) return 'T' + m[1];
+  var re = /(?:^|[^\d])(\d{13})(?!\d)/g;
+  while ((m = re.exec(c))) { if (corpOk(m[1]) && /[〒丁ТtΤτ7イ]$/.test(c.slice(0, m.index + m[0].length - 13))) return 'T' + m[1]; }
+  return '';
+}
+
 // レシートの文字から、日付・合計・税率ごとの金額・登録番号・お店を拾い出す
 function parseReceipt(text) {
   var t = half(text || '');
@@ -752,8 +768,7 @@ function parseReceipt(text) {
   while (!out.date && (m = reY.exec(flat))) out.date = okDate(Number(m[1]), Number(m[2]), Number(m[3]));
   var reS = /(?:^|[^\d])(\d{2})\/(\d{1,2})\/(\d{1,2})(?!\d)/g;
   while (!out.date && (m = reS.exec(flat))) out.date = okDate(2000 + Number(m[1]), Number(m[2]), Number(m[3]));
-  m = flat.replace(/[\s\-]/g, '').match(/T(\d{13})/);
-  if (m) out.inv = 'T' + m[1];
+  out.inv = findInv(flat);
   // 行の中の金額（いちばん大きいもの）。%の数字や電話番号は除く
   function amountIn(s) {
     var x = s.replace(/\d{2,4}-\d{2,4}-\d{3,4}/g, ' ').replace(/\d+(\.\d+)?\s*%/g, ' ');
