@@ -752,7 +752,8 @@ function findInv(flat) {
 
 // レシートの文字から、日付・合計・税率ごとの金額・登録番号・お店を拾い出す
 function parseReceipt(text) {
-  var t = half(text || '');
+  // 文字読み取りで「1,958」の「,」が「.」になることがある。円に小数はないので、.のあと3けたは「,」に戻す
+  var t = half(text || '').replace(/(\d)\.(\d{3})(?!\d)/g, '$1,$2');
   var lines = t.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(String);
   var out = {date: '', total: 0, r8: 0, r10: 0, inv: '', party: '', partyKnown: false};
   var nowY = new Date().getFullYear();
