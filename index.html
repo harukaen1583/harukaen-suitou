@@ -233,15 +233,17 @@ td.r,th.r{text-align:right}
 <!-- 残高合わせ -->
 <section data-tab="count" hidden>
 <div class="card">
-  <h2>残高合わせ</h2>
-  <div class="note">手元の現金を数えて、お札と硬貨の枚数を入れてください。出納帳の残高と比べます。</div>
+  <h2>残高合わせ（月の終わりなど）</h2>
+  <div class="note">手元の現金の合計を入れると、出納帳の残高と比べます。差があるときは、入れ忘れがないか確かめてから、下のボタンで「現金過不足」として出納帳に記録できます。</div>
   <label for="cDate">数えた日</label>
   <input id="cDate" type="date">
-  <div class="coins" id="coins" style="margin-top:12px"></div>
+  <label for="cTotal">手元の現金の合計（円）</label>
+  <input id="cTotal" type="text" inputmode="numeric" class="money" autocomplete="off">
+  <details id="coinBox" style="margin-top:10px"><summary style="cursor:pointer;color:var(--accent);font-weight:700">お札・硬貨の枚数から数える（なくてもよい）</summary>
+    <div class="coins" id="coins" style="margin-top:12px"></div>
+  </details>
   <div class="result" id="cResult"></div>
-  <label for="cMemo">メモ（なくてもよい）</label>
-  <input id="cMemo" type="text" autocomplete="off">
-  <button class="primary" id="cSave" type="button">数えた結果を保存</button>
+  <button class="primary" id="cAdj" type="button" style="display:none"></button>
   <div class="status" id="cStatus" role="status" aria-live="polite"></div>
 </div>
 <div class="card" id="cHistCard" style="display:none">
@@ -905,27 +907,44 @@ function coinCounts() {
   document.querySelectorAll('#coins [data-coin]').forEach(function (el) { c[el.dataset.coin] = toNum(el.value) || 0; });
   return c;
 }
+// 枚数を入れたら、その合計を「手元の現金の合計」に入れる
+function coinsToTotal() {
+  var c = coinCounts(), total = 0, any = false;
+  COINS.forEach(function (v) { if (c[v]) any = true; total += (c[v] || 0) * v; var em = document.querySelector('#coins [data-sub="' + v + '"]'); if (em) em.textContent = yen((c[v] || 0) * v); });
+  if (any) $('cTotal').value = total.toLocaleString();
+  calcCount();
+}
+var cDiff = 0;
 function calcCount() {
-  var c = coinCounts(), total = 0;
-  COINS.forEach(function (v) { total += (c[v] || 0) * v; var em = document.querySelector('#coins [data-sub="' + v + '"]'); if (em) em.textContent = yen((c[v] || 0) * v); });
-  var d = $('cDate').value || today(), book = balanceAt(d), diff = total - book;
+  var raw = $('cTotal').value.trim(), total = toNum(raw), has = raw !== '' && total !== null && total >= 0;
+  var d = $('cDate').value || today(), book = balanceAt(d), diff = has ? total - book : 0;
   var pend = D.receipts.length ? '\n※ 確かめ待ちのレシートが ' + D.receipts.length + '枚あります。まだ帳簿に入っていません。' : '';
   var box = $('cResult');
-  box.className = 'result' + (total ? (diff === 0 ? ' ok' : ' ng') : '');
-  box.innerHTML = '数えた合計：<b>' + yen(total) + '</b><br>帳簿の残高（' + jpDate(d) + 'の終わり）：<b>' + yen(book) + '</b><br>' +
-    (total ? (diff === 0 ? 'ぴったり合っています' : '差：<b>' + (diff > 0 ? '+' : '−') + yen(Math.abs(diff)) + '</b>（' + (diff > 0 ? '現金が多い＝入金の入れ忘れ、または出金の入れすぎ' : '現金が少ない＝出金の入れ忘れ、または入金の入れすぎ') + '）') : '') +
+  box.className = 'result' + (has ? (diff === 0 ? ' ok' : ' ng') : '');
+  box.innerHTML = (has ? '手元の現金：<b>' + yen(total) + '</b><br>' : '') + '帳簿の残高（' + jpDate(d) + 'の終わり）：<b>' + yen(book) + '</b><br>' +
+    (has ? (diff === 0 ? 'ぴったり合っています' : '差：<b>' + (diff > 0 ? '+' : '−') + yen(Math.abs(diff)) + '</b>（' + (diff > 0 ? '現金が多い＝入金の入れ忘れ、または出金の入れすぎ' : '現金が少ない＝出金の入れ忘れ、または入金の入れすぎ') + '）') : '') +
     '<span style="white-space:pre-wrap;font-size:14px">' + esc(pend) + '</span>';
+  cDiff = diff;
+  var btn = $('cAdj');
+  btn.dataset.sure = '';
+  btn.style.display = has && diff !== 0 ? '' : 'none';
+  btn.textContent = '差 ' + (diff > 0 ? '+' : '−') + yen(Math.abs(diff)) + ' を「現金過不足」として記録';
 }
-function saveCount() {
-  if (busy) return;
-  var d = $('cDate').value;
+// 差を現金過不足として出納帳に入れる（現金が多い＝入金、少ない＝出金）
+function recordAdjust() {
+  if (busy || !cDiff) return;
+  var btn = $('cAdj'), d = $('cDate').value;
   if (!d) return statusTo('cStatus', '数えた日を入れてください。', true);
-  busy = true; $('cSave').disabled = true; statusTo('cStatus', '保存しています…');
-  api('saveCount', {date: d, coins: coinCounts(), memo: $('cMemo').value.trim()}).then(function (res) {
-    statusTo('cStatus', res.message);
-    document.querySelectorAll('#coins [data-coin]').forEach(function (el) { el.value = ''; });
-    $('cMemo').value = ''; calcCount();
-  }).catch(function (e) { statusTo('cStatus', e.message, true); }).then(function () { busy = false; $('cSave').disabled = false; });
+  if (d > today()) return statusTo('cStatus', '日付が今日より後になっています。', true);
+  if (!acctOf('現金過不足')) return statusTo('cStatus', '勘定科目に「現金過不足」がありません。', true);
+  if (btn.dataset.sure !== '1') { btn.dataset.sure = '1'; btn.textContent = '本当に記録する（' + jpDate(d) + '・' + (cDiff > 0 ? '入金' : '出金') + ' ' + yen(Math.abs(cDiff)) + '）'; return; }
+  var amt = Math.abs(cDiff), io = cDiff > 0 ? '入金' : '出金';
+  busy = true; btn.disabled = true; statusTo('cStatus', '記録しています…');
+  api('saveEntries', {date: d, io: io, party: '', inv: '', memo: '手元の現金 ' + yen(toNum($('cTotal').value)) + '（残高合わせ）', editId: '', receiptId: '',
+    lines: [{desc: '現金過不足（' + (io === '入金' ? '現金が多い' : '現金が少ない') + '）', acct: '現金過不足', tax: '対象外', amount: amt, asset: false}]}).then(function () {
+    statusTo('cStatus', '出納帳に記録しました：' + jpDate(d) + ' ' + io + ' ' + yen(amt) + '（現金過不足）');
+    calcCount();
+  }).catch(function (e) { statusTo('cStatus', e.message, true); }).then(function () { busy = false; btn.disabled = false; });
 }
 function renderCountHist() {
   var list = D.counts.slice().sort(function (a, b) { return a.date < b.date ? 1 : -1; }).slice(0, 20);
@@ -1035,9 +1054,10 @@ $('camIn').addEventListener('change', function () { uploadFiles(this.files); thi
 $('filesIn').addEventListener('change', function () { uploadFiles(this.files); this.value = ''; });
 $('prevM').addEventListener('click', function () { viewMonth = shiftMonth(viewMonth, -1); openRow = ''; renderBook(); });
 $('nextM').addEventListener('click', function () { viewMonth = shiftMonth(viewMonth, 1); openRow = ''; renderBook(); });
-$('coins').addEventListener('input', calcCount);
+$('coins').addEventListener('input', coinsToTotal);
+$('cTotal').addEventListener('input', calcCount);
 $('cDate').addEventListener('change', calcCount);
-$('cSave').addEventListener('click', saveCount);
+$('cAdj').addEventListener('click', recordAdjust);
 $('oYear').addEventListener('change', fillOpening);
 $('oSave').addEventListener('click', saveOpening);
 ['xYear', 'xFrom', 'xTo'].forEach(function (id) { $(id).addEventListener('change', function () {
