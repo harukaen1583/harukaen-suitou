@@ -105,6 +105,12 @@ td.r,th.r{text-align:right}
 .result b{font-size:20px}
 .result.ok{background:var(--okSoft);color:var(--ok)}
 .result.ng{background:var(--outSoft);color:var(--out)}
+.viewBar{display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;margin-bottom:10px}
+.viewBar .seg button{padding:11px 14px;font-size:16px}
+.seg button.on[data-span]{background:var(--soft);color:var(--accent);border:2px solid var(--accent)}
+#acctSum tr[data-acct]{cursor:pointer}
+#acctSum tr[data-acct] td:first-child{text-decoration:underline;text-decoration-color:#aeb6c2;text-underline-offset:3px}
+#acctSum tr.on td{background:#eef3fb}
 .row3{display:grid;grid-template-columns:1fr auto 1fr;gap:8px;align-items:center}
 @media(max-width:560px){.book{font-size:14px}.book td,.book th{padding:6px 3px}body{padding:0 9px 18px}#top{margin:0 -9px}.card{padding:12px}#mainTabs button{font-size:14px}.coins{grid-template-columns:1fr}.sumRow{grid-template-columns:1fr 1fr}}
 </style>
@@ -215,6 +221,7 @@ td.r,th.r{text-align:right}
 <!-- 出納帳 -->
 <section data-tab="book" hidden>
 <div class="card">
+  <div class="viewBar"><select id="acctSel" aria-label="科目で切り替える"></select><div class="seg" id="spanSeg"><button type="button" data-span="month" class="on">月</button><button type="button" data-span="year">年</button></div></div>
   <div class="monthNav"><button type="button" id="prevM" aria-label="前の月">‹</button><strong id="monthTitle"></strong><button type="button" id="nextM" aria-label="次の月">›</button></div>
   <div class="sumRow" id="sumRow"></div>
   <div class="warnbox" id="bookWarn" style="display:none"></div>
@@ -225,7 +232,8 @@ td.r,th.r{text-align:right}
   <div id="bookList"></div>
 </div>
 <div class="card">
-  <h2>科目ごとの合計</h2>
+  <h2 id="acctSumTitle">科目ごとの合計</h2>
+  <p class="note" id="acctSumNote" style="margin:0 0 6px">科目を押すと、その科目の記録だけを表示します。</p>
   <div id="acctSum"></div>
 </div>
 </section>
@@ -291,7 +299,7 @@ var TAXES = ['課税10%', '軽減8%', '非課税', '対象外'];
 var COINS = [10000, 5000, 2000, 1000, 500, 100, 50, 10, 5, 1];
 var COIN_NAME = {10000: '1万円', 5000: '5千円', 2000: '2千円', 1000: '千円', 500: '500円', 100: '100円', 50: '50円', 10: '10円', 5: '5円', 1: '1円'};
 var D = {entries: [], accounts: [], favorites: [], receipts: [], counts: [], openings: []};
-var tab = 'entry', busy = false, viewMonth = '', openRow = '';
+var tab = 'entry', busy = false, viewMonth = '', openRow = '', viewAcct = '', viewSpan = 'month';
 // 入力の画面の状態
 var F = {io: '出金', lines: [], editId: '', receiptId: '', receipt: null};
 var byParty = {}, byDesc = {}, byInv = {}, imgCache = {};
@@ -366,6 +374,11 @@ function balanceAt(date) {
   var from = base ? base.year + '-01-01' : '', bal = base ? base.amount : 0;
   D.entries.forEach(function (e) { if (e.date >= from && e.date <= date) bal += e.io === '入金' ? e.amount : -e.amount; });
   return bal;
+}
+// その日の始めの残高（1月1日は、その年の「年の始めの残高」があればその額）
+function carryAt(date) {
+  var y = Number(date.slice(0, 4)), op = D.openings.filter(function (o) { return o.year === y; })[0];
+  return op && date === y + '-01-01' ? op.amount : balanceAt(addDay(date, -1));
 }
 function noOpeningFor(date) { var y = Number(date.slice(0, 4)); return !D.openings.some(function (o) { return o.year <= y; }); }
 
@@ -858,28 +871,74 @@ function parseReceipt(text) {
 // ---- 出納帳 ----
 function monthLabel(ym) { return Number(ym.slice(0, 4)) + '年' + Number(ym.slice(5, 7)) + '月'; }
 function shiftMonth(ym, n) { var d = new Date(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)) - 1 + n, 1); return d.getFullYear() + '-' + pad(d.getMonth() + 1); }
+// 科目の切り替えの一覧（勘定科目の並び順。記録にだけある科目も足す）
+function renderAcctSel() {
+  var names = D.accounts.slice().sort(function (x, y) { return x.order - y.order; }).map(function (x) { return x.name; });
+  D.entries.forEach(function (e) { if (e.acct && names.indexOf(e.acct) < 0) names.push(e.acct); });
+  if (viewAcct && names.indexOf(viewAcct) < 0) names.push(viewAcct);
+  $('acctSel').innerHTML = '<option value="">すべての科目</option>' + names.map(function (n) { return '<option value="' + esc(n) + '">' + esc(n) + '</option>'; }).join('');
+  $('acctSel').value = viewAcct;
+}
 function renderBook() {
   if (!viewMonth) viewMonth = today().slice(0, 7);
-  var from = viewMonth + '-01', to = viewMonth + '-' + pad(lastDay(Number(viewMonth.slice(0, 4)), Number(viewMonth.slice(5, 7))));
-  $('monthTitle').textContent = monthLabel(viewMonth);
-  var start = balanceAt(addDay(from, -1)), bal = start, inS = 0, outS = 0;
-  var list = sortedEntries(D.entries.filter(function (e) { return e.date >= from && e.date <= to; }));
-  var html = list.map(function (e) {
-    if (e.io === '入金') { bal += e.amount; inS += e.amount; } else { bal -= e.amount; outS += e.amount; }
-    return bookRow(e, bal);
-  });
-  $('bookList').innerHTML = '<table class="book"><tr><th>日付</th><th>内容</th><th class="r">入金</th><th class="r">出金</th><th class="r">残高</th></tr>' +
-    '<tr class="carry"><td colspan="4">前の月からの繰越</td><td class="n">' + yen(start) + '</td></tr>' +
-    (html.length ? html.join('') : '<tr><td colspan="5" class="note">この月の記録はありません。</td></tr>') +
-    (html.length ? '<tr class="carry"><td colspan="2">この月の合計</td><td class="n plus">' + yen(inS) + '</td><td class="n minus">' + yen(outS) + '</td><td class="n">' + yen(bal) + '</td></tr>' : '') +
-    '</table>';
-  $('sumRow').innerHTML = '<div>繰越<b>' + yen(start) + '</b></div><div>入金<b class="plus">' + yen(inS) + '</b></div><div>出金<b class="minus">' + yen(outS) + '</b></div><div>月末の残高<b>' + yen(bal) + '</b></div>';
-  var w = [];
-  if (noOpeningFor(from)) w.push('この年の「1月1日の現金残高」がまだ入っていないので、残高は0円から数えています（「残高」のタブで入れられます）。');
-  if (bal < 0) w.push('残高がマイナスになっています。入れ忘れや、入金と出金の取り違えがないか確かめてください。');
+  renderAcctSel();
+  document.querySelectorAll('#spanSeg button').forEach(function (b) { b.classList.toggle('on', b.dataset.span === viewSpan); });
+  var y = viewMonth.slice(0, 4), yearMode = viewSpan === 'year';
+  var from = yearMode ? y + '-01-01' : viewMonth + '-01';
+  var to = yearMode ? y + '-12-31' : viewMonth + '-' + pad(lastDay(Number(y), Number(viewMonth.slice(5, 7))));
+  var span = yearMode ? 'この年' : 'この月';
+  $('monthTitle').textContent = yearMode ? Number(y) + '年（1〜12月）' : monthLabel(viewMonth);
+  $('prevM').setAttribute('aria-label', yearMode ? '前の年' : '前の月'); $('nextM').setAttribute('aria-label', yearMode ? '次の年' : '次の月');
+  var all = sortedEntries(D.entries.filter(function (e) { return e.date >= from && e.date <= to; }));
+  var list = viewAcct ? all.filter(function (e) { return e.acct === viewAcct; }) : all;
+  var inS = 0, outS = 0, html, w = [];
+  if (!viewAcct) {
+    var start = carryAt(from), bal = start;
+    html = list.map(function (e) {
+      if (e.io === '入金') { bal += e.amount; inS += e.amount; } else { bal -= e.amount; outS += e.amount; }
+      return bookRow(e, bal);
+    });
+    $('bookList').innerHTML = '<table class="book"><tr><th>日付</th><th>内容</th><th class="r">入金</th><th class="r">出金</th><th class="r">残高</th></tr>' +
+      '<tr class="carry"><td colspan="4">' + (yearMode ? '前の年からの繰越' : '前の月からの繰越') + '</td><td class="n">' + yen(start) + '</td></tr>' +
+      (html.length ? html.join('') : '<tr><td colspan="5" class="note">' + span + 'の記録はありません。</td></tr>') +
+      (html.length ? '<tr class="carry"><td colspan="2">' + span + 'の合計</td><td class="n plus">' + yen(inS) + '</td><td class="n minus">' + yen(outS) + '</td><td class="n">' + yen(bal) + '</td></tr>' : '') +
+      '</table>';
+    $('sumRow').innerHTML = '<div>繰越<b>' + yen(start) + '</b></div><div>入金<b class="plus">' + yen(inS) + '</b></div><div>出金<b class="minus">' + yen(outS) + '</b></div><div>' + (yearMode ? '年末' : '月末') + 'の残高<b>' + yen(bal) + '</b></div>';
+    if (noOpeningFor(from)) w.push('この年の「1月1日の現金残高」がまだ入っていないので、残高は0円から数えています（「残高」のタブで入れられます）。');
+    if (bal < 0) w.push('残高がマイナスになっています。入れ忘れや、入金と出金の取り違えがないか確かめてください。');
+  } else {
+    // 科目を選んだとき：残高の代わりに、その科目の累計
+    list.forEach(function (e) { if (e.io === '入金') inS += e.amount; else outS += e.amount; });
+    var mixed = inS > 0 && outS > 0, cum = 0;
+    html = list.map(function (e) {
+      cum += mixed ? (e.io === '入金' ? e.amount : -e.amount) : e.amount;
+      return bookRow(e, cum);
+    });
+    var net = mixed ? inS - outS : inS + outS;
+    $('bookList').innerHTML = '<table class="book"><tr><th>日付</th><th>内容</th><th class="r">入金</th><th class="r">出金</th><th class="r">累計</th></tr>' +
+      (html.length ? html.join('') : '<tr><td colspan="5" class="note">' + span + 'は「' + esc(viewAcct) + '」の記録はありません。</td></tr>') +
+      (html.length ? '<tr class="carry"><td colspan="2">' + span + 'の合計</td><td class="n plus">' + (inS ? yen(inS) : '') + '</td><td class="n minus">' + (outS ? yen(outS) : '') + '</td><td class="n">' + yen(net) + '</td></tr>' : '') +
+      '</table>';
+    $('sumRow').innerHTML = '<div>件数<b>' + list.length + '件</b></div><div>入金<b class="plus">' + yen(inS) + '</b></div><div>出金<b class="minus">' + yen(outS) + '</b></div><div>' + (mixed ? '差し引き' : '合計') + '<b>' + yen(net) + '</b></div>';
+    w.push('「' + viewAcct + '」の記録だけを表示しています。右の列は残高ではなく、この科目の' + span + 'の累計です。');
+  }
   $('bookWarn').textContent = w.join('\n'); $('bookWarn').style.display = w.length ? '' : 'none';
+  if (viewAcct && yearMode) {
+    // 科目を選んで「年」：月ごとの合計
+    $('acctSumTitle').textContent = '「' + viewAcct + '」の月ごとの合計';
+    $('acctSumNote').textContent = '月を押すと、その月だけを表示します。';
+    var mIn = {}, mOut = {};
+    list.forEach(function (e) { var m = Number(e.date.slice(5, 7)); if (e.io === '入金') mIn[m] = (mIn[m] || 0) + e.amount; else mOut[m] = (mOut[m] || 0) + e.amount; });
+    var rows = '';
+    for (var m = 1; m <= 12; m++) rows += '<tr data-month="' + y + '-' + pad(m) + '"' + (mIn[m] || mOut[m] ? '' : ' class="note"') + ' style="cursor:pointer"><td>' + m + '月</td><td class="r plus">' + (mIn[m] ? yen(mIn[m]) : '') + '</td><td class="r minus">' + (mOut[m] ? yen(mOut[m]) : '') + '</td></tr>';
+    $('acctSum').innerHTML = '<table><tr><th>月</th><th class="r">入金</th><th class="r">出金</th></tr>' + rows +
+      '<tr class="carry"><td><b>合計</b></td><td class="r plus"><b>' + (inS ? yen(inS) : '') + '</b></td><td class="r minus"><b>' + (outS ? yen(outS) : '') + '</b></td></tr></table>';
+    return;
+  }
+  $('acctSumTitle').textContent = '科目ごとの合計';
+  $('acctSumNote').textContent = viewAcct ? '別の科目を押すと切り替わります。もう一度押すと、すべての科目に戻ります。' : '科目を押すと、その科目の記録だけを表示します。';
   var sum = {};
-  list.forEach(function (e) { var k = e.io + '｜' + e.acct; sum[k] = (sum[k] || 0) + e.amount; });
+  all.forEach(function (e) { var k = e.io + '｜' + e.acct; sum[k] = (sum[k] || 0) + e.amount; });
   var keys = Object.keys(sum).sort(function (a, b) {
     var ia = a.indexOf('入金') === 0 ? 0 : 1, ib = b.indexOf('入金') === 0 ? 0 : 1;
     if (ia !== ib) return ia - ib;
@@ -887,8 +946,8 @@ function renderBook() {
   });
   $('acctSum').innerHTML = keys.length ? '<table><tr><th>科目</th><th class="r">金額</th></tr>' + keys.map(function (k) {
     var p = k.split('｜');
-    return '<tr><td><span class="' + (p[0] === '入金' ? 'plus' : 'minus') + '">' + p[0] + '</span>　' + esc(p[1]) + '</td><td class="r">' + yen(sum[k]) + '</td></tr>';
-  }).join('') + '</table>' : '<div class="note">この月の記録はありません。</div>';
+    return '<tr data-acct="' + esc(p[1]) + '"' + (p[1] === viewAcct ? ' class="on"' : '') + '><td><span class="' + (p[0] === '入金' ? 'plus' : 'minus') + '">' + p[0] + '</span>　' + esc(p[1]) + '</td><td class="r">' + yen(sum[k]) + '</td></tr>';
+  }).join('') + '</table>' : '<div class="note">' + span + 'の記録はありません。</div>';
 }
 function accOrder(name) { var a = acctOf(name); return a ? a.order : 999; }
 
@@ -1052,8 +1111,16 @@ $('photoBtn').addEventListener('click', function () { $('photoOne').click(); });
 $('photoOne').addEventListener('change', function () { if (this.files[0]) attachPhoto(this.files[0]); this.value = ''; });
 $('camIn').addEventListener('change', function () { uploadFiles(this.files); this.value = ''; });
 $('filesIn').addEventListener('change', function () { uploadFiles(this.files); this.value = ''; });
-$('prevM').addEventListener('click', function () { viewMonth = shiftMonth(viewMonth, -1); openRow = ''; renderBook(); });
-$('nextM').addEventListener('click', function () { viewMonth = shiftMonth(viewMonth, 1); openRow = ''; renderBook(); });
+$('prevM').addEventListener('click', function () { viewMonth = shiftMonth(viewMonth, viewSpan === 'year' ? -12 : -1); openRow = ''; renderBook(); });
+$('nextM').addEventListener('click', function () { viewMonth = shiftMonth(viewMonth, viewSpan === 'year' ? 12 : 1); openRow = ''; renderBook(); });
+$('acctSel').addEventListener('change', function () { viewAcct = this.value; openRow = ''; renderBook(); });
+$('spanSeg').addEventListener('click', function (e) { var b = e.target.closest('button[data-span]'); if (!b) return; viewSpan = b.dataset.span; openRow = ''; renderBook(); });
+$('acctSum').addEventListener('click', function (e) {
+  var r = e.target.closest('tr[data-acct], tr[data-month]'); if (!r) return;
+  if (r.dataset.month) { viewMonth = r.dataset.month; viewSpan = 'month'; }
+  else viewAcct = viewAcct === r.dataset.acct ? '' : r.dataset.acct;
+  openRow = ''; renderBook(); $('monthTitle').scrollIntoView({block: 'start', behavior: 'smooth'});
+});
 $('coins').addEventListener('input', coinsToTotal);
 $('cTotal').addEventListener('input', calcCount);
 $('cDate').addEventListener('change', calcCount);
@@ -1095,5 +1162,7 @@ $('keyBtn').addEventListener('click', function () {
 $('date').value = today();
 if (getKey()) load(); else showKey();
 </script>
+<!-- 売上タブ（2026-12 追加。中身は uriage.js） -->
+<script src="uriage.js"></script>
 </body>
 </html>
