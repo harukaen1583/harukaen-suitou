@@ -950,7 +950,9 @@ function parseReceipt(text) {
   out.inv = findInv(flat);
   // 行の中の金額（いちばん大きいもの）。%の数字や電話番号は除く
   function amountIn(s) {
-    var x = s.replace(/\d{2,4}-\d{2,4}-\d{3,4}/g, ' ').replace(/\d+(\.\d+)?\s*%/g, ' ');
+    var x = s.replace(/\d{2,4}-\d{2,4}-\d{3,4}/g, ' ').replace(/\d+(\.\d+)?\s*%/g, ' ')
+      // ガソリンの量（25.50L）や単価（@156.9）、小数の数字は金額ではない（円に小数はない）
+      .replace(/\d+(?:\s*\.\s*\d+)?\s*\(?\s*[LＬℓ](?![A-Za-z])\)?/g, ' ').replace(/[@＠]\s*[\d.,]+/g, ' ').replace(/\d+\s*\.\s*\d+/g, ' ');
     var nums = (x.match(/\d{1,3}(?:,\d{3})+|\d+/g) || []).map(function (v) { return Number(v.replace(/,/g, '')); }).filter(function (v) { return v > 0 && v < 10000000; });
     return nums.length ? Math.max.apply(null, nums) : 0;
   }
@@ -971,7 +973,8 @@ function parseReceipt(text) {
     var a8 = Math.floor(out.r8 * 1.08), a10 = Math.floor(out.r10 * 1.1);
     if (Math.abs(a8 + a10 - out.total) <= 2) { out.r8 = a8; out.r10 = out.total - a8; }
   }
-  if (!out.total && (out.r8 || out.r10)) out.total = out.r8 + out.r10;
+  // 合計が税率ごとの額より小さいのは読み違い（「合計13点」の13など）。税率ごとの額の和にする
+  if (!out.total || out.r8 + out.r10 > out.total) out.total = out.r8 + out.r10 || out.total;
   // 手書きの領収書など：「¥」の付いた金額のうち、いちばん大きいもの
   if (!out.total) {
     (t.match(/[¥￥]\s*[\d,]+/g) || []).forEach(function (s) { var v = Number(s.replace(/[^\d]/g, '')); if (v > out.total && v < 10000000) out.total = v; });
