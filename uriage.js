@@ -216,11 +216,20 @@
   function half(s) { return String(s || '').replace(/[０-９Ａ-Ｚａ-ｚ％．，／：－￥]/g, function (c) { return c === '￥' ? '¥' : String.fromCharCode(c.charCodeAt(0) - 0xFEE0); }); }
 
   function readPhoto(file) {
-    if (!file || S.busy) return;
+    var stEl = $('svPhotoStatus');
+    if (!file) return;
+    if (S.busy) {
+      // 読み取り中に撮った写真も捨てない：レシートタブの送り待ちに回す（届くと「確かめ待ち」に入る）
+      if (window.queueFiles) { window.queueFiles([file]); stEl.textContent = '前の写真を読み取っているところでした。いま撮った写真は捨てずに「レシート」タブの「確かめ待ち」に送ります。'; }
+      else stEl.textContent = '前の写真を読み取っているところです。終わってから、もう一度撮ってください。';
+      stEl.style.color = 'var(--warn)'; return;
+    }
     S.busy = true;
-    var stEl = $('svPhotoStatus'); stEl.style.color = 'var(--accent)';
+    stEl.style.color = 'var(--accent)';
+    var shot = '';
     stEl.textContent = '写真を保存して、文字を読み取っています…（10秒ほど）';
     resizeImage(file).then(function (dataUrl) {
+      shot = dataUrl;
       return api('addReceipt', {data: dataUrl.split(',')[1], mime: 'image/jpeg', direct: true}).then(function (res) {
         imgCache[res.receipt.fileId] = dataUrl;
         $('svImgBox').innerHTML = '<img class="rimg" alt="日計の写真" src="' + dataUrl + '">';
@@ -242,7 +251,14 @@
         if (old) msgs.push(jpDate(old.date) + 'はもう記録があります。保存すると置きかえます。');
         if (!res.ocrError) { stEl.textContent = msgs.join('\n'); stEl.style.color = (p.unknown.length || p.total !== t.total) ? 'var(--warn)' : 'var(--accent)'; }
       });
-    }).catch(function (e) { stEl.textContent = e.message; stEl.style.color = 'var(--warn)'; })
+    }).catch(function (e) {
+      stEl.textContent = e.message; stEl.style.color = 'var(--warn)';
+      // 送れなかった写真は捨てずに、レシートタブの送り待ちに回す（届くと「確かめ待ち」に入る）
+      if (shot && window.queueDataUrl && !/合言葉/.test(e.message)) {
+        window.queueDataUrl(shot, '日計', e.message);
+        stEl.textContent = e.message + '\n写真はこのスマホに残しました。「レシート」タブの「送れなかった写真」から送り直せます。届いたら「確かめ待ち」に入ります。';
+      }
+    })
       .then(function () { S.busy = false; });
   }
 

@@ -67,6 +67,11 @@ pre{white-space:pre-wrap;font-size:14px;background:#f2f4f7;padding:8px;border-ra
 /* 一覧 */
 .item{display:flex;gap:10px;align-items:flex-start;padding:11px 0;border-top:1px solid var(--line)}
 .item:first-child{border-top:0}
+.qlog{margin-top:8px;font-size:15px;line-height:1.6}
+.qlog div{padding:3px 0;border-top:1px dashed var(--line)}
+.qlog .ng{color:var(--warn);font-weight:700}.qlog .ok{color:var(--ok)}
+.unsent{border:2px solid var(--warn);border-radius:12px;padding:12px;margin-top:12px;background:var(--outSoft)}
+.unsent img{width:64px;height:64px;object-fit:cover;border-radius:6px;border:1px solid var(--line)}
 .item .txt{flex:1;min-width:0}
 .item .nm{font-size:17px;font-weight:700}
 .item .sm{font-size:14px;color:#5b6573;margin-top:2px}
@@ -119,7 +124,7 @@ td.r,th.r{text-align:right}
 <div id="top">
   <div id="mainTabs" role="tablist" style="display:none">
     <button type="button" role="tab" data-tab="entry" class="on">入力</button>
-    <button type="button" role="tab" data-tab="receipt">レシート<span class="badge" id="rcptBadge" style="display:none"></span></button>
+    <button type="button" role="tab" data-tab="receipt">レシート<span class="badge" id="rcptBadge" style="display:none"></span><span class="badge" id="unsentBadge" style="display:none;background:#fff;color:var(--warn);border:2px solid var(--warn)">未送</span></button>
     <button type="button" role="tab" data-tab="book">出納帳</button>
     <button type="button" role="tab" data-tab="count">残高</button>
     <button type="button" role="tab" data-tab="export">税理士</button>
@@ -211,6 +216,13 @@ td.r,th.r{text-align:right}
   </div>
   <div class="note" style="margin-top:8px">うまく読むこつ：レシートを平らにして、明るいところで、レシートだけが写るように真上から撮る。</div>
   <div class="status" id="upStatus" role="status" aria-live="polite"></div>
+  <div class="qlog" id="qLog"></div>
+  <div class="unsent" id="unsentBox" style="display:none">
+    <div style="font-weight:700;color:var(--warn)" id="unsentTitle"></div>
+    <div class="note" style="margin:4px 0 8px">写真はこのスマホの中に残してあります。電波のよいところで「もう一度送る」を押してください。次にこのアプリを開いたときにも、自動で送り直します。</div>
+    <div id="unsentList" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+    <div style="display:flex;gap:8px;margin-top:10px"><button type="button" class="small" id="unsentRetry" style="background:var(--accent);color:#fff;border-color:var(--accent)">もう一度送る</button><button type="button" class="small del" id="unsentDel">残した写真を消す</button></div>
+  </div>
 </div>
 <div class="card">
   <h2 id="pendTitle">確かめ待ち</h2>
@@ -347,6 +359,7 @@ function load() {
   api('load').then(function () {
     $('loadCard').style.display = 'none'; $('app').style.display = ''; $('mainTabs').style.display = 'flex';
     if (!F.lines.length) resetForm();
+    qResume();
   }).catch(function (e) {
     if ($('keyCard').style.display === 'none') { $('loadNote').textContent = e.message; $('loadNote').style.color = 'var(--warn)'; }
   });
@@ -653,12 +666,14 @@ function resizeImage(file) {
     img.src = url;
   });
 }
+// 入力の画面で1枚だけ写真を付けるとき（読み取った中身をその場で使う）
 function uploadFiles(files, direct) {
   files = Array.prototype.slice.call(files || []);
-  if (!files.length || busy) return Promise.resolve();
+  if (!files.length) return Promise.resolve();
+  var st = direct ? 'status' : 'upStatus';
+  if (busy) { statusTo(st, 'ほかの保存の途中です。終わってから、もう一度写真を選んでください。', true); return Promise.resolve(); }
   busy = true;
   var n = files.length, done = 0, errs = [], last = null;
-  var st = direct ? 'status' : 'upStatus';
   var chain = Promise.resolve();
   files.forEach(function (f, i) {
     chain = chain.then(function () {
@@ -674,12 +689,132 @@ function uploadFiles(files, direct) {
   });
   return chain.then(function () {
     busy = false;
-    var msg = done + '枚を読み取りました。' + (errs.length ? '\n' + errs.join('\n') : '');
-    if (direct) return last;
-    statusTo(st, msg + (done ? '\n下の「確かめ待ち」から1枚ずつ確かめてください。' : ''), errs.length > 0);
+    if (direct && errs.length) statusTo(st, '写真を付けられませんでした。\n' + errs.join('\n'), true);
     return last;
   });
 }
+
+// ---- レシートの送り待ち（2026-12 追加）----
+// 撮った写真は、まずこのスマホの中（IndexedDB）に残してから送る。届いたら消す。
+// 送っている途中に次を撮っても捨てずに順番に送る。送れなかった写真は残して、あとで送り直す。
+var Q = {list: [], running: false, log: [], seq: 0, tried: false};
+var QDB = null;
+function qdb() {
+  if (QDB) return QDB;
+  QDB = new Promise(function (resolve) {
+    try {
+      var rq = indexedDB.open('harukaen_suitou', 1);
+      rq.onupgradeneeded = function () { rq.result.createObjectStore('unsent', {keyPath: 'id'}); };
+      rq.onsuccess = function () { resolve(rq.result); };
+      rq.onerror = function () { resolve(null); };
+    } catch (e) { resolve(null); }
+  });
+  return QDB;
+}
+function qStore(mode, fn) {
+  return qdb().then(function (db) {
+    if (!db) return null;
+    return new Promise(function (resolve) {
+      try {
+        var tx = db.transaction('unsent', mode), r = fn(tx.objectStore('unsent'));
+        tx.oncomplete = function () { resolve(r && r.result); };
+        tx.onerror = tx.onabort = function () { resolve(null); };
+      } catch (e) { resolve(null); }
+    });
+  });
+}
+function qPut(item) { return qStore('readwrite', function (st) { return st.put({id: item.id, dataUrl: item.dataUrl, added: item.added, err: item.err || ''}); }); }
+function qDel(id) { return qStore('readwrite', function (st) { return st['delete'](id); }); }
+function qAll() { return qStore('readonly', function (st) { return st.getAll(); }).then(function (r) { return r || []; }); }
+function nowHM() { var d = new Date(); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+function qLog(cls, msg) { Q.log.unshift({cls: cls, msg: nowHM() + '　' + msg}); Q.log = Q.log.slice(0, 30); renderQueue(); }
+function qWaiting() { return Q.list.filter(function (x) { return !x.err; }); }
+function qFailed() { return Q.list.filter(function (x) { return x.err; }); }
+// 写真を受け取ったら、すぐ小さくしてスマホに残し、送り待ちに並べる
+function queueFiles(files, label) {
+  files = Array.prototype.slice.call(files || []);
+  if (!files.length) return;
+  var chain = Promise.resolve();
+  files.forEach(function (f) {
+    chain = chain.then(function () {
+      return resizeImage(f).then(function (dataUrl) { return queueDataUrl(dataUrl, label); })
+        .catch(function (e) { qLog('ng', '写真を開けませんでした（' + e.message + '）。もう一度撮ってください。'); });
+    });
+  });
+}
+function queueDataUrl(dataUrl, label, err) {
+  var item = {id: 'U' + Date.now() + '_' + (++Q.seq), dataUrl: dataUrl, added: new Date().toISOString(), err: err || '', label: label || ''};
+  Q.list.push(item);
+  return qPut(item).then(function () { renderQueue(); qRun(); });
+}
+// 1枚ずつ順に送る（2分たっても返事がなければ、いったん「送れなかった」にする）
+function qRun() {
+  if (Q.running) return;
+  var item = qWaiting()[0];
+  if (!item) { renderQueue(); return; }
+  Q.running = item.id; renderQueue();
+  var timedOut = false, finished = false;
+  var timer = setTimeout(function () {
+    if (finished) return;
+    timedOut = true; finished = true;
+    item.err = '返事がありませんでした（電波が弱いかもしれません）';
+    qPut(item); qLog('ng', '送れませんでした：' + item.err);
+    Q.running = false; qRun();
+  }, 120000);
+  api('addReceipt', {data: item.dataUrl.split(',')[1], mime: 'image/jpeg', direct: false}).then(function (res) {
+    imgCache[res.receipt.fileId] = item.dataUrl;
+    var p = parseReceipt(res.receipt.text);
+    Q.list = Q.list.filter(function (x) { return x !== item; });
+    qDel(item.id);
+    var what = (p.party || 'お店の名前は読めず') + '・' + (p.total ? yen(p.total) : '金額は読めず');
+    qLog('ok', '✓ 届きました（' + what + '）' + (timedOut ? '　※遅れて届きました' : '') + (res.ocrError ? '\n' + res.ocrError : ''));
+  }, function (e) {
+    if (timedOut) return;
+    item.err = e.message;
+    qPut(item); qLog('ng', '✗ 送れませんでした：' + e.message);
+  }).then(function () {
+    clearTimeout(timer);
+    if (timedOut) { renderQueue(); return; }
+    finished = true; Q.running = false; qRun();
+  });
+}
+function qRetry() {
+  qFailed().forEach(function (x) { x.err = ''; qPut(x); });
+  renderQueue(); qRun();
+}
+function qDropAll() {
+  var btn = $('unsentDel');
+  if (btn.dataset.sure !== '1') { btn.dataset.sure = '1'; btn.textContent = '本当に消す（もう送れません）'; return; }
+  btn.dataset.sure = ''; btn.textContent = '残した写真を消す';
+  qFailed().forEach(function (x) { qDel(x.id); });
+  Q.list = Q.list.filter(function (x) { return !x.err; });
+  qLog('ng', '送れなかった写真を消しました。');
+}
+function renderQueue() {
+  var wait = qWaiting(), fail = qFailed(), st = '';
+  if (Q.running) st = '写真を送って、文字を読み取っています…（1枚30秒ほど）' + (wait.length > 1 ? '\nあと ' + (wait.length - 1) + '枚 待っています。続けて撮っても大丈夫です。' : '\n続けて撮っても大丈夫です。順番に送ります。');
+  else if (!fail.length && Q.log.length) st = '撮った写真は全部届きました。下の「確かめ待ち」から1枚ずつ確かめてください。';
+  statusTo('upStatus', st);
+  $('qLog').innerHTML = Q.log.map(function (l) { return '<div class="' + l.cls + '">' + esc(l.msg) + '</div>'; }).join('');
+  $('unsentBox').style.display = fail.length ? '' : 'none';
+  $('unsentTitle').textContent = '送れなかった写真が ' + fail.length + '枚あります';
+  $('unsentList').innerHTML = fail.map(function (x) { return '<img alt="送れなかった写真" src="' + x.dataUrl + '" title="' + esc(x.err) + '">'; }).join('');
+  var bad = fail.length + wait.length;
+  $('unsentBadge').style.display = bad ? '' : 'none';
+  $('unsentBadge').textContent = fail.length ? '未送' + fail.length : '送信中';
+}
+// アプリを開いたとき：前に送れなかった写真があれば、送り直す
+function qResume() {
+  if (Q.tried) return; Q.tried = true;
+  qAll().then(function (rows) {
+    if (!rows.length) return;
+    rows.sort(function (a, b) { return a.added < b.added ? -1 : 1; });
+    rows.forEach(function (r) { if (!Q.list.some(function (x) { return x.id === r.id; })) Q.list.push({id: r.id, dataUrl: r.dataUrl, added: r.added, err: ''}); });
+    qLog('ng', '前に送れなかった写真が ' + rows.length + '枚あったので、送り直します。');
+    qRun();
+  });
+}
+window.queueDataUrl = queueDataUrl; window.queueFiles = queueFiles;
 function renderPending() {
   var list = D.receipts;
   $('rcptBadge').textContent = list.length; $('rcptBadge').style.display = list.length ? '' : 'none';
@@ -1109,8 +1244,10 @@ $('dropBtn').addEventListener('click', dropReceipt);
 $('favAdd').addEventListener('click', addFav);
 $('photoBtn').addEventListener('click', function () { $('photoOne').click(); });
 $('photoOne').addEventListener('change', function () { if (this.files[0]) attachPhoto(this.files[0]); this.value = ''; });
-$('camIn').addEventListener('change', function () { uploadFiles(this.files); this.value = ''; });
-$('filesIn').addEventListener('change', function () { uploadFiles(this.files); this.value = ''; });
+$('camIn').addEventListener('change', function () { queueFiles(this.files); this.value = ''; });
+$('filesIn').addEventListener('change', function () { queueFiles(this.files); this.value = ''; });
+$('unsentRetry').addEventListener('click', qRetry);
+$('unsentDel').addEventListener('click', qDropAll);
 $('prevM').addEventListener('click', function () { viewMonth = shiftMonth(viewMonth, viewSpan === 'year' ? -12 : -1); openRow = ''; renderBook(); });
 $('nextM').addEventListener('click', function () { viewMonth = shiftMonth(viewMonth, viewSpan === 'year' ? 12 : 1); openRow = ''; renderBook(); });
 $('acctSel').addEventListener('change', function () { viewAcct = this.value; openRow = ''; renderBook(); });
