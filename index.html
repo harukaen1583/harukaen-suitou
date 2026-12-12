@@ -532,7 +532,8 @@ function save() {
   api('saveEntries', d).then(function () {
     var msg = (wasEdit ? '直しました：' : '保存しました：') + jpDate(d.date) + ' ' + d.io + ' ' + yen(total);
     resetForm(true);
-    if (wasReceipt && D.receipts.length) { msg += '\n次のレシートを開きました（あと' + D.receipts.length + '枚）。'; openReceipt(D.receipts[0].id); }
+    var nx = pendingList();
+    if (wasReceipt && nx.length) { msg += '\n次のレシートを開きました（あと' + nx.length + '枚）。'; openReceipt(nx[0].id); }
     else if (wasReceipt) msg += '\n確かめ待ちのレシートは、これで全部です。';
     statusTo('status', msg);
   }).catch(function (e) { statusTo('status', e.message, true); })
@@ -815,17 +816,59 @@ function qResume() {
   });
 }
 window.queueDataUrl = queueDataUrl; window.queueFiles = queueFiles;
+// ---- 重なり（2026-12 追加）：もう入力したレシートを、もう一度撮ったもの ----
+// 日計：精算日の「春香園 レジ」の販売金額の合計が、レシートの中に ¥ で書いてあれば重なり
+// ほか：同じ日・同じお店（登録番号か名前）の出金で、1枚のレシートの合計が同じなら重なり
+function dupOf(r) {
+  var t = half(r.text || ''), flat = t.replace(/\s/g, ''), m, sum;
+  if (/日計明細/.test(t) && (m = t.match(/精算\s*(20\d{2})[-\/.](\d{1,2})[-\/.](\d{1,2})/))) {
+    var d = m[1] + '-' + pad(Number(m[2])) + '-' + pad(Number(m[3]));
+    sum = D.entries.filter(function (e) { return e.date === d && e.io === '入金' && e.party === '春香園 レジ' && e.acct === '販売金額'; })
+      .reduce(function (a, e) { return a + e.amount; }, 0);
+    if (sum > 0 && (flat.indexOf('¥' + sum.toLocaleString('en-US')) >= 0 || flat.indexOf('¥' + sum) >= 0)) return jpDate(d) + 'の日計（' + yen(sum) + '）はもう入っています';
+    return '';
+  }
+  var p = parseReceipt(r.text);
+  if (!p.date || !p.total) return '';
+  var groups = {};
+  D.entries.forEach(function (e) {
+    if (e.date !== p.date || e.io !== '出金') return;
+    if (!((p.inv && e.inv === p.inv) || (p.party && e.party === p.party))) return;
+    var k = e.receipt || e.id; groups[k] = (groups[k] || 0) + e.amount;
+  });
+  var hit = Object.keys(groups).filter(function (k) { return k !== r.fileId && groups[k] === p.total; })[0];
+  return hit ? jpDate(p.date) + 'の' + (p.party || 'レシート') + ' ' + yen(p.total) + 'はもう入っています' : '';
+}
+// 確かめ待ちのうち、重なりでないもの
+function pendingList() { return D.receipts.filter(function (r) { return !dupOf(r); }); }
 function renderPending() {
-  var list = D.receipts;
+  var list = pendingList(), dups = D.receipts.filter(function (r) { return dupOf(r); });
   $('rcptBadge').textContent = list.length; $('rcptBadge').style.display = list.length ? '' : 'none';
   $('pendTitle').textContent = '確かめ待ち（' + list.length + '枚）';
-  $('pendList').innerHTML = list.length ? list.map(function (r) {
+  $('pendList').innerHTML = (list.length ? list.map(function (r) {
     var p = parseReceipt(r.text);
     return '<div class="item"><div class="txt"><div class="nm">' + (p.date ? jpDate(p.date, true) : '日付が読めませんでした') + '</div>' +
       '<div class="sm">' + esc(p.party || 'お店の名前が読めませんでした') + '・' + (p.total ? yen(p.total) : '金額が読めませんでした') + '</div>' +
       '<div class="sm">撮った日時：' + esc(r.taken) + '</div></div>' +
       '<div><button type="button" class="small" data-open="' + esc(r.id) + '" style="background:var(--accent);color:#fff;border-color:var(--accent)">確かめる</button></div></div>';
-  }).join('') : '<div class="note">確かめ待ちのレシートはありません。</div>';
+  }).join('') : '<div class="note">確かめ待ちのレシートはありません。</div>') +
+  (dups.length ? '<div style="margin-top:14px;padding-top:10px;border-top:2px dashed var(--line)"><div style="font-weight:700">入力済みのレシートと同じもの（' + dups.length + '枚）</div>' +
+    '<div class="note">同じレシートを2回撮ったようです。帳簿にはもう入っているので、外して大丈夫です。</div>' +
+    dups.map(function (r) {
+      return '<div class="item"><div class="txt"><div class="sm">' + esc(dupOf(r)) + '</div><div class="sm">撮った日時：' + esc(r.taken) + '</div></div>' +
+        '<div><button type="button" class="small" data-open="' + esc(r.id) + '">見る</button></div></div>';
+    }).join('') +
+    '<button type="button" class="sub" id="dupDrop">重なりをまとめて外す</button></div>' : '');
+}
+function dropDups() {
+  var btn = $('dupDrop');
+  if (busy || !btn) return;
+  if (btn.dataset.sure !== '1') { btn.dataset.sure = '1'; btn.textContent = '本当に外す（写真はドライブのごみ箱へ）'; return; }
+  var ids = D.receipts.filter(function (r) { return dupOf(r); }).map(function (r) { return r.id; });
+  busy = true; btn.disabled = true; btn.textContent = '外しています…';
+  var chain = Promise.resolve(), n = 0;
+  ids.forEach(function (id) { chain = chain.then(function () { return api('dropReceipt', {id: id}).then(function () { n++; }); }); });
+  chain.catch(function (e) { window.alert(e.message); }).then(function () { busy = false; statusTo('upStatus', n + '枚の重なりを外しました。'); });
 }
 function showImage(fileId, info, box) {
   var put = function (src) {
@@ -854,7 +897,7 @@ function openReceipt(id) {
   $('cancelBtn').style.display = ''; $('dropBtn').style.display = '';
   fillFromReceipt(p);
   $('rcptText').textContent = r.text || '（文字が読み取れませんでした）';
-  showImage(r.fileId, '撮った日時：' + r.taken + '　残り ' + D.receipts.length + '枚');
+  showImage(r.fileId, '撮った日時：' + r.taken + '　残り ' + pendingList().length + '枚');
   statusTo('status', '写真と見比べて、ちがうところを直してから保存してください。');
 }
 function fillFromReceipt(p) {
@@ -889,7 +932,8 @@ function dropReceipt() {
   busy = true;
   api('dropReceipt', {id: F.receiptId}).then(function (res) {
     resetForm(true);
-    if (D.receipts.length) { openReceipt(D.receipts[0].id); statusTo('status', res.message + '\n次のレシートを開きました。'); }
+    var nx = pendingList();
+    if (nx.length) { openReceipt(nx[0].id); statusTo('status', res.message + '\n次のレシートを開きました。'); }
     else statusTo('status', res.message);
   }).catch(function (e) { statusTo('status', e.message, true); }).then(function () { busy = false; });
 }
@@ -1115,7 +1159,7 @@ var cDiff = 0;
 function calcCount() {
   var raw = $('cTotal').value.trim(), total = toNum(raw), has = raw !== '' && total !== null && total >= 0;
   var d = $('cDate').value || today(), book = balanceAt(d), diff = has ? total - book : 0;
-  var pend = D.receipts.length ? '\n※ 確かめ待ちのレシートが ' + D.receipts.length + '枚あります。まだ帳簿に入っていません。' : '';
+  var pend = pendingList().length ? '\n※ 確かめ待ちのレシートが ' + pendingList().length + '枚あります。まだ帳簿に入っていません。' : '';
   var box = $('cResult');
   box.className = 'result' + (has ? (diff === 0 ? ' ok' : ' ng') : '');
   box.innerHTML = (has ? '手元の現金：<b>' + yen(total) + '</b><br>' : '') + '帳簿の残高（' + jpDate(d) + 'の終わり）：<b>' + yen(book) + '</b><br>' +
@@ -1195,7 +1239,7 @@ function updateExportWarn() {
   if (r.from > r.to) w.push('はじめの月が、おわりの月より後になっています。');
   var n = D.entries.filter(function (e) { return e.date >= r.from && e.date <= r.to; }).length;
   w.push('この期間の記録：' + n + '件');
-  if (D.receipts.length) w.push('確かめ待ちのレシートが ' + D.receipts.length + '枚あります。先に片付けると、出し忘れがありません。');
+  if (pendingList().length) w.push('確かめ待ちのレシートが ' + pendingList().length + '枚あります。先に片付けると、出し忘れがありません。');
   if (noOpeningFor(r.from)) w.push('この年の「1月1日の現金残高」がまだ入っていません（「残高」のタブ）。');
   $('xWarn').textContent = w.join('\n'); $('xWarn').style.display = '';
 }
@@ -1279,6 +1323,7 @@ document.addEventListener('click', function (e) {
   b = e.target.closest('button[data-favdel]'); if (b) return delFav(b);
   b = e.target.closest('button[data-rmline]'); if (b) { readLines(); F.lines.splice(Number(b.dataset.rmline), 1); renderLines(); return; }
   b = e.target.closest('button[data-open]'); if (b) return openReceipt(b.dataset.open);
+  if (e.target.closest('#dupDrop')) return dropDups();
   b = e.target.closest('button[data-edit]'); if (b) return startEdit(b.dataset.edit);
   b = e.target.closest('button[data-del]'); if (b) return askDelete(b);
   b = e.target.closest('button[data-img]'); if (b) { var box = b.closest('.txt').querySelector('[data-imgbox]'); if (box) showImage(b.dataset.img, '', box); return; }
